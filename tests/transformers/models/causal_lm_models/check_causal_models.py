@@ -227,7 +227,12 @@ def check_causal_lm_pytorch_vs_kv_vs_ort_vs_ai100(
         )
 
     with model_export_compile_lock(model_name):
-        onnx_model_path = qeff_model.export(use_onnx_subfunctions=use_onnx_subfunctions)
+        onnx_model_path = qeff_model.export(
+            prefill_seq_len=prompt_len
+            if qeff_model.config.model_type in {"qwen3_5_text", "qwen3_5_moe_text"}
+            else None,
+            use_onnx_subfunctions=use_onnx_subfunctions,
+        )
         if _RUN_CPU_REFERENCES and not compile_only and continuous_batching is False and not skip_onnxruntime:
             ort_tokens = api_runner.run_kv_model_on_ort(onnx_model_path, is_tlm=is_tlm)
             gen_len = ort_tokens.shape[-1]

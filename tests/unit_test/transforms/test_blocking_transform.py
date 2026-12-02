@@ -21,6 +21,7 @@ KVCacheTransform._module_mapping), not the raw HF attention class types (the key
 """
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -28,9 +29,61 @@ from torch import nn
 
 from QEfficient.blocking import attention_blocking
 from QEfficient.blocking.attention_blocking import AttentionBlockingConfig, BlockingMode
+from QEfficient.blocking.blocking_configurator import resolve_gated_delta_prefill_config
 
 VOCAB_SIZE = 500
 CTX_LEN = 32
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+@pytest.mark.parametrize(
+    "cpl,chunk_size,expected",
+    [(8, None, 8), (1024, None, 1024), (1024, 1024, 1024), (None, 128, 128), (None, None, 32)],
+)
+def test_gdn_prefill_chunk_size_resolves_from_cpl(model_type, cpl, chunk_size, expected):
+    config = {"gdn_chunk_size": chunk_size, "gdn_num_head_blocks": 2}
+    original = deepcopy(config)
+    actual_cpl, actual_config = resolve_gated_delta_prefill_config(SimpleNamespace(model_type=model_type), cpl, config)
+    assert actual_cpl == expected
+    assert actual_config == {"gdn_chunk_size": expected, "gdn_num_head_blocks": 2}
+    assert config == original
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+def test_gdn_prefill_rejects_mismatched_chunk_size(model_type):
+    with pytest.raises(ValueError, match="prefill_seq_len == gdn_chunk_size"):
+        resolve_gated_delta_prefill_config(SimpleNamespace(model_type=model_type), 1024, {"gdn_chunk_size": 64})
+
+
+@pytest.mark.parametrize("size", [-1, 0, 8])
+def test_gdn_prefill_requires_positive_integer_sizes(size):
+    model_config = SimpleNamespace(model_type="qwen3_5_text")
+    if size > 0:
+        expected = (size, {"gdn_chunk_size": size})
+        assert resolve_gated_delta_prefill_config(model_config, size, {}) == expected
+        assert resolve_gated_delta_prefill_config(model_config, None, {"gdn_chunk_size": size}) == expected
+    else:
+        with pytest.raises(ValueError, match="prefill_seq_len must be a positive integer"):
+            resolve_gated_delta_prefill_config(model_config, size, {})
+        with pytest.raises(ValueError, match="gdn_chunk_size must be a positive integer"):
+            resolve_gated_delta_prefill_config(model_config, None, {"gdn_chunk_size": size})
+
+
+@pytest.mark.parametrize(
+    "model_type,cpl,config",
+    [
+        ("qwen3_5_text", 1, {"gdn_chunk_size": 64}),
+        ("qwen3_5_moe_text", 1, {}),
+        ("qwen3_5_text", 8, {"target_layer_ids": [0], "gdn_chunk_size": 64}),
+        ("qwen3_5_moe_text", 8, {"speculative_model_type": "dflash", "gdn_chunk_size": 64}),
+        ("qwen3_next", 1024, {}),
+        ("llama", 1024, None),
+    ],
+)
+def test_gdn_prefill_preserves_decode_dflash_and_other_models(model_type, cpl, config):
+    actual_cpl, actual_config = resolve_gated_delta_prefill_config(SimpleNamespace(model_type=model_type), cpl, config)
+    assert actual_cpl == cpl
+    assert actual_config is config
 
 
 # ---------------------------------------------------------------------------

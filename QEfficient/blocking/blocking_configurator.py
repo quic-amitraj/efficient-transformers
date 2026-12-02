@@ -724,3 +724,35 @@ def build_gated_delta_config_for_transform(
         gated_delta_config["full_state_update"] = True
 
     return gated_delta_config or None
+
+
+def resolve_gated_delta_prefill_config(
+    model_config: Any, prefill_seq_len: Optional[int], qaic_config: Optional[dict]
+) -> tuple[Optional[int], Optional[dict]]:
+    """Resolve Qwen3.5's single-chunk prefill contract before tracing or compiling."""
+    if getattr(model_config, "model_type", None) not in {"qwen3_5_text", "qwen3_5_moe_text"}:
+        return prefill_seq_len, qaic_config
+    config = dict(qaic_config or {})
+    if config.get("target_layer_ids") or config.get("speculative_model_type") == "dflash":
+        return prefill_seq_len, qaic_config
+    # The existing decode-only path uses prefill_seq_len=1; its GDN chunk is
+    # independent of the single-token query length.
+    if type(prefill_seq_len) is int and prefill_seq_len == 1:
+        return prefill_seq_len, qaic_config
+    chunk_size = config.get("gdn_chunk_size")
+    if chunk_size is not None and (isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1):
+        raise ValueError("Qwen3.5 gdn_chunk_size must be a positive integer.")
+    cpl = (
+        prefill_seq_len
+        if prefill_seq_len is not None
+        else (chunk_size if chunk_size is not None else ONNX_EXPORT_EXAMPLE_SEQ_LEN)
+    )
+    if isinstance(cpl, bool) or not isinstance(cpl, int) or cpl < 1:
+        raise ValueError("Qwen3.5 prefill_seq_len must be a positive integer.")
+    if chunk_size is not None and chunk_size != cpl:
+        raise ValueError(
+            f"Qwen3.5 prefill requires prefill_seq_len == gdn_chunk_size; got {cpl} and {chunk_size}. "
+            "Use repeated prefill calls for prompts longer than CPL."
+        )
+    config["gdn_chunk_size"] = cpl
+    return cpl, config

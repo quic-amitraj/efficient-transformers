@@ -5,6 +5,7 @@
 #
 # ----------------------------------------------------------------------------
 
+import json
 import math
 import os
 import warnings
@@ -38,6 +39,7 @@ from QEfficient.base.onnx_transforms import FP16ClipTransform, SplitTensorsTrans
 from QEfficient.blocking.attention_blocking import HEADPAR_CPDP_LAYOUT_GQA_V1, BlockingMode
 from QEfficient.blocking.blocking_configurator import (
     get_compact_headpar_specialization_dims,
+    resolve_gated_delta_prefill_config,
     validate_headpar_cpdp_layout,
 )
 from QEfficient.exporter.weight_free.checkpoint_transforms import (
@@ -86,6 +88,7 @@ from QEfficient.transformers.models.pytorch_transforms import (
     DFlashDLMTransform,
     DFlashTLMTransform,
     DFlashTransform,
+    GatedDeltaConfigTransform,
     KVCacheExternalModuleMapperTransform,
     KVCacheTransform,
     PoolingTransform,
@@ -4711,6 +4714,34 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             ensure_rope_cache_length(position_offset + prefill_seq_len)
         return position_offset
 
+    def _resolve_gated_delta_prefill(self, prefill_seq_len, qaic_config):
+        config = qaic_config or {}
+        if (
+            self.model.config.model_type not in {"qwen3_5_text", "qwen3_5_moe_text"}
+            or config.get("target_layer_ids")
+            or config.get("speculative_model_type") == "dflash"
+            or (type(prefill_seq_len) is int and prefill_seq_len == 1)
+        ):
+            return prefill_seq_len, qaic_config
+        prefill_seq_len, qaic_config = resolve_gated_delta_prefill_config(
+            self.model.config, prefill_seq_len, qaic_config
+        )
+        previous_cpl = self.hash_params.get("gdn_export_seq_len")
+        if previous_cpl is not None and prefill_seq_len not in (None, 1, previous_cpl) and self._is_weights_offloaded:
+            raise ValueError(
+                "Changing Qwen3.5 CPL after weight offload requires reloading the model and a fresh export."
+            )
+        if qaic_config and qaic_config.get("gdn_chunk_size") is not None:
+            gated_delta_config = {"chunk_size": qaic_config["gdn_chunk_size"]}
+            if qaic_config.get("gdn_full_state_update"):
+                gated_delta_config["full_state_update"] = True
+            self.model, transformed = GatedDeltaConfigTransform.apply(self.model, gated_delta_config)
+            if transformed:
+                self.hash_params["gated_delta_kwargs"] = gated_delta_config
+                self.hash_params["gdn_prefill_contract"] = "single_chunk_prefill_v1"
+                self.hash_params["gdn_export_seq_len"] = prefill_seq_len
+        return prefill_seq_len, qaic_config
+
     def export(
         self,
         export_dir: str | None = None,
@@ -4771,6 +4802,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         )
         kwargs["enable_chunking"] = enable_chunking
         qaic_config = kwargs.pop("qaic_config", getattr(self.model, "qaic_config", None))
+        prefill_seq_len, qaic_config = self._resolve_gated_delta_prefill(prefill_seq_len, qaic_config)
         validate_headpar_cpdp_layout(
             qaic_config,
             getattr(self.model, "headpar_cpdp_cache_layout", None),
@@ -5767,6 +5799,13 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         if artifacts:
             compiler_options["artifacts"] = True
         qaic_config = compiler_options.pop("qaic_config", getattr(self.model, "qaic_config", None))
+        prefill_seq_len, qaic_config = self._resolve_gated_delta_prefill(prefill_seq_len, qaic_config)
+        if onnx_path is not None and self.hash_params.get("gdn_prefill_contract") and prefill_seq_len != 1:
+            identity_path = Path(onnx_path).parent / "hashed_export_params.json"
+            identity = json.loads(identity_path.read_text()) if identity_path.is_file() else {}
+            expected = {key: self.hash_params.get(key) for key in ("gdn_prefill_contract", "gdn_export_seq_len")}
+            if any(identity.get(key) != value for key, value in expected.items()):
+                raise ValueError("Qwen3.5 ONNX does not match the GDN prefill configuration; create a fresh export.")
         validate_headpar_cpdp_layout(
             qaic_config,
             getattr(self.model, "headpar_cpdp_cache_layout", None),
