@@ -5,6 +5,10 @@
 #
 # -----------------------------------------------------------------------------
 
+import json
+from copy import deepcopy
+
+import numpy as np
 import pytest
 import torch
 
@@ -12,6 +16,121 @@ from QEfficient.transformers.models.qwen3_5.modeling_qwen3_5 import QEffQwen3_5G
 from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeGatedDeltaNet
 
 MAX_ABS_DEV_RECURSIVE_VS_ORIGINAL = 1e-4
+
+
+def _make_tiny_gdn_model(model_type):
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    from QEfficient import QEFFAutoModelForCausalLM
+
+    torch.manual_seed(42)
+    config = AutoConfig.for_model(
+        model_type,
+        hidden_size=32,
+        intermediate_size=64,
+        vocab_size=64,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        num_experts=2,
+        num_experts_per_tok=1,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        max_position_embeddings=4096,
+        attn_implementation="eager",
+    )
+    hf_model = AutoModelForCausalLM.from_config(config).eval()
+    qeff_model = QEFFAutoModelForCausalLM(deepcopy(hf_model), continuous_batching=True, qaic_config={})
+    return hf_model, qeff_model
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+@pytest.mark.parametrize("cpl", [8, 64, 1024])
+def test_gdn_cpl_export_prefill_and_decode_parity(model_type, cpl, tmp_path):
+    ort = pytest.importorskip("onnxruntime")
+    hf_model, qeff_model = _make_tiny_gdn_model(model_type)
+    onnx_path = qeff_model.export(export_dir=tmp_path / "export", prefill_seq_len=cpl, offload_pt_weights=False)
+    identity = json.loads((onnx_path.parent / "hashed_export_params.json").read_text())
+    assert identity["gdn_export_seq_len"] == cpl
+    assert qeff_model.model.model.layers[0].linear_attn.gdn_chunk_size == cpl
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    options.inter_op_num_threads = 1
+    options.log_severity_level = 3
+    session = ort.InferenceSession(str(onnx_path), sess_options=options, providers=["CPUExecutionProvider"])
+    specs = qeff_model.model.get_onnx_retained_state_specs(
+        batch_size=2, seq_len=cpl, kv_cache_shape=[2, 2, cpl, 8], continuous_batching=True
+    )
+    states = specs["past_key_values"]
+    ort_inputs = {
+        name: tensor.numpy().copy()
+        for name, tensor in zip(specs["input_names"], [tensor for layer in states for tensor in layer])
+    }
+    output_names = [output.name for output in session.get_outputs()]
+    all_ids = torch.randint(0, hf_model.config.vocab_size, (1, 2 * cpl + 2))
+    offset = 0
+    # Unpadded calls isolate the traced GDN scan from padding and slot-reuse behavior.
+    for length in (cpl, cpl, 1, 1):
+        # Limit the KV context to valid positions; the baseline ORT gather does
+        # not implement QAIC's sentinel handling for unused context positions.
+        if offset:
+            states = [list(layer) for layer in states]
+            for index, name in enumerate(("past_key.1", "past_value.1")):
+                states[1][index] = torch.nn.functional.pad(states[1][index], (0, 0, 0, length))
+                ort_inputs[name] = np.pad(ort_inputs[name], ((0, 0), (0, 0), (0, length), (0, 0)))
+        ids = all_ids[:, offset : offset + length]
+        positions = torch.arange(offset, offset + length).view(1, 1, length).repeat(4, 1, 1)
+        batch_index = torch.tensor([[0]])
+        with torch.no_grad():
+            expected = hf_model(input_ids=all_ids[:, : offset + length], use_cache=False).logits[:, -1:, :]
+            actual = qeff_model.model(
+                input_ids=ids, position_ids=positions, past_key_values=states, batch_index=batch_index
+            )
+        torch.testing.assert_close(actual.logits, expected, atol=2e-4, rtol=2e-4)
+        ort_inputs.update(input_ids=ids.numpy(), position_ids=positions.numpy(), batch_index=batch_index.numpy())
+        outputs = dict(zip(output_names, session.run(None, ort_inputs)))
+        np.testing.assert_allclose(outputs["logits"], expected.numpy(), atol=2e-4, rtol=2e-4)
+        states = actual.past_key_values
+        for name, state in zip(specs["input_names"], [tensor for layer in states for tensor in layer]):
+            ort_inputs[name] = outputs[f"{name}_RetainedState"]
+            np.testing.assert_allclose(ort_inputs[name], state.numpy(), atol=2e-4, rtol=2e-4)
+        offset += length
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+def test_gdn_compile_rejects_stale_prefill_export(model_type, tmp_path, monkeypatch):
+    _, qeff_model = _make_tiny_gdn_model(model_type)
+    onnx_path = qeff_model.export(export_dir=tmp_path / "export", prefill_seq_len=8, offload_pt_weights=False)
+    compile_calls = []
+    monkeypatch.setattr(qeff_model, "_compile", lambda **kwargs: compile_calls.append(kwargs) or "qpc")
+    assert qeff_model.compile(onnx_path=onnx_path, prefill_seq_len=8, full_batch_size=2) == "qpc"
+    assert compile_calls[0]["specializations"][0]["seq_len"] == 8
+
+    identity_path = onnx_path.parent / "hashed_export_params.json"
+    identity = json.loads(identity_path.read_text())
+    identity["gdn_export_seq_len"] = 64
+    identity_path.write_text(json.dumps(identity))
+    with pytest.raises(ValueError, match="create a fresh export"):
+        qeff_model.compile(onnx_path=onnx_path, prefill_seq_len=8, full_batch_size=2)
+    identity_path.unlink()
+    with pytest.raises(ValueError, match="create a fresh export"):
+        qeff_model.compile(onnx_path=onnx_path, prefill_seq_len=8, full_batch_size=2)
+    assert len(compile_calls) == 1
+
+
+def test_gdn_cpl_change_requires_reload_after_weight_offload(tmp_path):
+    _, qeff_model = _make_tiny_gdn_model("qwen3_5_text")
+    qeff_model.export(export_dir=tmp_path / "export", prefill_seq_len=8, offload_pt_weights=True)
+    assert qeff_model._is_weights_offloaded
+    with pytest.raises(ValueError, match="reloading the model and a fresh export"):
+        qeff_model.compile(prefill_seq_len=64, full_batch_size=2, qaic_config={"gdn_chunk_size": 64})
 
 
 def _build_chunk_masks(chunk_size: int, device: torch.device):
